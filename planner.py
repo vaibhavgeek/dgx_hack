@@ -9,14 +9,35 @@ RunPlan describing:
     - whether a synthetic local artifact page should be rendered, and from
       which stage's output
 
+The planner runs in TWO phases:
+
+    Phase A — plan_run()          runs BEFORE any stage. Picks intent,
+                                  complexity, target_duration_s, stages,
+                                  artifact spec, narration topic, and a
+                                  PROVISIONAL set of beats. The beats are
+                                  best-effort guesses; the reconciler pass
+                                  will refine them once the stages have
+                                  actually produced output.
+
+    Phase B — reconcile_beats()   runs AFTER all stages complete and the
+                                  artifact has been rendered. Given each
+                                  stage's real reply_text plus the artifact
+                                  contents, re-picks beats 1..3 with full
+                                  knowledge of what the pipeline actually
+                                  produced. Beat 0 is always trace_viewer.
+                                  Hard-fails on parse errors — caller must
+                                  handle. No silent fallback.
+
 The rest of the pipeline in make_demo.py is generic and works off of the plan.
 No book-specific / GitHub-specific / markdown-specific code lives here — those
 are just examples of what a valid plan can describe.
 
 Public API:
     plan_run(master_prompt, github_user, agents, model, openai_client) -> RunPlan
+    reconcile_beats(plan, stage_records, artifact_text, model, openai_client) -> list[Beat]
     default_book_plan(github_user, max_books) -> RunPlan   # safety fallback
     render_plan_for_log(plan) -> str                        # pretty-print
+    render_beats_for_log(beats, title) -> str               # pretty-print
 """
 from __future__ import annotations
 
@@ -70,6 +91,11 @@ class RunPlan:
     stages: list[Stage] = field(default_factory=list)
     beats: list[Beat] = field(default_factory=list)
     artifact: Optional[Artifact] = None
+    # NEW: complexity + planner-decided target duration for the finished demo.
+    # complexity ∈ {"simple", "medium", "complex"}; target_duration_s is
+    # clamped to [15.0, 45.0] by _validate_and_repair.
+    complexity: str = "medium"
+    target_duration_s: float = 25.0
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -83,12 +109,21 @@ class RunPlan:
         beats = [Beat(**b) for b in d.get("beats", [])]
         art_d = d.get("artifact")
         artifact = Artifact(**art_d) if art_d else None
+        complexity = str(d.get("complexity") or "medium").strip().lower()
+        if complexity not in ("simple", "medium", "complex"):
+            complexity = "medium"
+        try:
+            target = float(d.get("target_duration_s") or 25.0)
+        except (TypeError, ValueError):
+            target = 25.0
         return cls(
             intent=d.get("intent") or "",
             narration_topic=d.get("narration_topic") or "",
             stages=stages,
             beats=beats,
             artifact=artifact,
+            complexity=complexity,
+            target_duration_s=target,
         )
 
 
@@ -124,7 +159,7 @@ def templated_url_for_hint(hint: str, github_user: str) -> Optional[str]:
 # ---------------------------------------------------------------------------
 # Prompt construction
 # ---------------------------------------------------------------------------
-_SYSTEM_PROMPT = """You plan a ~20-second screen-recording demo of a multi-agent run.
+_SYSTEM_PROMPT = """You plan a short screen-recording demo of a multi-agent run.
 
 You are given:
   - A MASTER PROMPT describing what the user wants the agents to accomplish.
@@ -138,6 +173,8 @@ You MUST return strict JSON matching this schema exactly:
 {
   "intent": "<one short kebab-case label, e.g. hiring-assessment, book-recs, hn-summary>",
   "narration_topic": "<one sentence describing what happens, present tense>",
+  "complexity": "<simple | medium | complex>",
+  "target_duration_s": <float, 15.0 .. 45.0>,
   "stages": [
     {
       "agent": "<one of the given agent names>",
@@ -152,7 +189,7 @@ You MUST return strict JSON matching this schema exactly:
       "source": "planner", "url": "https://..." },
     { "kind": "external_url",  "label": "<short label>",
       "source": "stage", "stage_index": <0-based index into stages>,
-      "url_hint": "<substring like linkedin.com or github.com>" },
+      "url_hint": "<substring like linkedin.com, or empty for first URL in reply>" },
     { "kind": "artifact",      "label": "<short label>" }
   ],
   "artifact": {
@@ -163,26 +200,65 @@ You MUST return strict JSON matching this schema exactly:
   }
 }
 
-Rules:
+Complexity rubric — pick honestly based on the master prompt:
+  - simple  → 15..20s, 1 stage. Single lookup or one-shot summary.
+  - medium  → 22..30s, 2 stages. Gather then analyse/produce.
+  - complex → 32..45s, 2 or 3 stages. Multiple external URLs, comparison,
+              cross-referencing, or a judgment call.
+Set target_duration_s inside the band that matches your chosen complexity.
+
+Stage rules:
   - `stages` has 1..3 entries. Prefer 2 stages when the master prompt naturally
-    splits into "gather" then "analyse/produce".
+    splits into "gather" then "analyse/produce". Use 3 stages only when the
+    prompt genuinely needs it (e.g. compare two sources then synthesise).
   - Later stage tasks MAY reference earlier stage outputs by writing
     `{<output_role>}` in the task string — those placeholders will be replaced
     at runtime with the earlier stage's reply text. Example: if stage 1 has
     output_role "profile", stage 2's task may contain "PROFILE:\\n{profile}".
+
+Beat rules — pick URLs that VISUALLY PROVE what the agents did. Beats should
+tell the story a viewer can watch:
   - `beats` MUST have exactly 4 entries. Beat 0 SHOULD be `trace_viewer`.
     The last beat SHOULD be `artifact` if you set an artifact, else another
-    `external_url`. The middle two beats are the story — pick URLs that
-    visually anchor what the agents did.
-  - `external_url` with `source: "planner"` needs a concrete `url`.
-  - `external_url` with `source: "stage"` needs `stage_index` and `url_hint`
-    (a substring of the URL host the beat should show, e.g. "linkedin.com").
-  - `artifact` may be null / omitted if the run doesn't produce a synthetic
-    local page. In that case ALL 4 beats must be trace_viewer or external_url.
+    `external_url`. The middle beats are the story.
+  - IMPORTANT: your beat list is PROVISIONAL. A second planner pass runs
+    after the stages complete and re-selects beats 1..3 with full access to
+    each stage's real output plus the rendered artifact. Emit reasonable
+    defaults so a mid-pipeline abort still has a viewable plan, but do not
+    over-invest in URL specifics you cannot verify yet. When in doubt,
+    prefer topic-based search URLs (google.com/search?q=...) over guessing
+    a specific canonical URL that may not appear in stage output.
+  - ANY public URL is fair game. Do NOT default to books, GitHub, or LinkedIn
+    unless the master prompt actually calls for them. Good examples:
+      * Google search results: "https://www.google.com/search?q=<url-encoded query>"
+      * Google Maps: "https://www.google.com/maps/place/<place>"
+      * YouTube search or a specific video
+      * Wikipedia articles
+      * Hacker News threads / users
+      * arXiv abstracts
+      * Twitter/X profiles or tweets
+      * Stack Overflow questions
+      * Product pages, news articles, docs, blog posts
+      * The developer's personal site
+    Pick what a curious human would actually open to verify each stage.
+  - `external_url` with `source: "planner"` needs a concrete `url` (full
+    https URL). Use this when YOU already know the URL from the master prompt.
+  - `external_url` with `source: "stage"` needs `stage_index` and `url_hint`.
+    `url_hint` is a SUBSTRING match against URLs found in that stage's reply
+    (e.g. "linkedin.com", "arxiv.org"). Empty string means "first URL in the
+    reply". Use this when the agent's own output is expected to contain the
+    URL to visit.
+  - `artifact` beat may be null / omitted if the run doesn't produce a
+    synthetic local page. In that case ALL 4 beats must be trace_viewer or
+    external_url.
+
+Artifact rules:
   - `artifact.source_role` MUST match one of the stages' output_role values.
   - The renderer "markdown" wraps the stage's reply_text with an H1 titled
     `artifact.title` and renders it as markdown. Use "raw" only when the stage
     already returns HTML.
+
+Style:
   - Everything the user could care about — the developer, the topic, the
     verdict — should be reflected somewhere in the plan. Don't be generic;
     let the master prompt drive the specifics.
@@ -286,6 +362,22 @@ def _validate_and_repair(raw: dict[str, Any],
     intent = str(raw.get("intent") or "").strip() or "demo"
     narration_topic = str(raw.get("narration_topic") or "").strip() \
         or "The pipeline runs the requested task and shows its output."
+
+    # Complexity: {simple, medium, complex}, default medium.
+    complexity = str(raw.get("complexity") or "").strip().lower()
+    if complexity not in ("simple", "medium", "complex"):
+        complexity = "medium"
+
+    # Target duration: clamp to [15, 45]; if missing, default by complexity.
+    complexity_defaults = {"simple": 18.0, "medium": 25.0, "complex": 38.0}
+    try:
+        target_duration = float(raw.get("target_duration_s"))
+    except (TypeError, ValueError):
+        target_duration = complexity_defaults[complexity]
+    if target_duration < 15.0:
+        target_duration = 15.0
+    if target_duration > 45.0:
+        target_duration = 45.0
 
     stages_raw = raw.get("stages") or []
     if not isinstance(stages_raw, list) or not stages_raw:
@@ -411,6 +503,8 @@ def _validate_and_repair(raw: dict[str, Any],
         stages=stages,
         beats=beats,
         artifact=artifact,
+        complexity=complexity,
+        target_duration_s=target_duration,
     )
 
 
@@ -544,6 +638,8 @@ def default_book_plan(github_user: str, max_books: int = 3) -> RunPlan:
             source_role="books",
             renderer="markdown",
         ),
+        complexity="medium",
+        target_duration_s=25.0,
     )
 
 
@@ -554,6 +650,8 @@ def render_plan_for_log(plan: RunPlan) -> str:
     lines = []
     lines.append("─── RunPlan ─────────────────────────────────────")
     lines.append(f"intent           : {plan.intent}")
+    lines.append(f"complexity       : {plan.complexity}")
+    lines.append(f"target_duration  : {plan.target_duration_s:.1f}s")
     lines.append(f"narration_topic  : {plan.narration_topic}")
     lines.append(f"stages           : {len(plan.stages)}")
     for i, s in enumerate(plan.stages):
