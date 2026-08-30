@@ -570,6 +570,311 @@ def plan_run(
 
 
 # ---------------------------------------------------------------------------
+# Phase B: post-run beat reconciliation
+# ---------------------------------------------------------------------------
+class ReconcilerError(RuntimeError):
+    """Raised when the phase-B reconciler cannot produce a valid final beat list.
+
+    Callers should treat this as a hard-fail — no silent fallback.
+    """
+
+
+_RECONCILE_SYSTEM_PROMPT = """You are the second-pass beat planner for a short
+screen-recording demo of a multi-agent run.
+
+Phase A already produced the plan (intent, stages, artifact spec, provisional
+beats). The stages HAVE NOW EXECUTED. You are given their real reply text,
+plus the rendered contents of the local artifact page. Your job is to pick
+the FINAL four beats the screen recorder will visit, using that real evidence.
+
+You MUST return strict JSON in this schema — nothing else, no commentary:
+
+{
+  "beats": [
+    { "kind": "trace_viewer", "label": "local trace log" },
+    { ... beat 1 ... },
+    { ... beat 2 ... },
+    { ... beat 3 ... }
+  ],
+  "notes": "<one short sentence explaining any change from the provisional beats>"
+}
+
+Beat schemas (identical to phase A):
+
+  trace_viewer:
+    { "kind": "trace_viewer", "label": "<short label>" }
+
+  artifact:
+    { "kind": "artifact", "label": "<short label>" }
+    Only valid if the plan actually declares an artifact.
+
+  external_url (planner-supplied URL, most common in phase B):
+    { "kind": "external_url", "label": "<short label>",
+      "source": "planner", "url": "https://..." }
+
+  external_url (extracted from a stage's reply text at record time):
+    { "kind": "external_url", "label": "<short label>",
+      "source": "stage", "stage_index": <0-based>,
+      "url_hint": "<substring, or empty for first URL in reply>" }
+
+Hard rules:
+  - Return EXACTLY 4 beats. No more, no fewer.
+  - Beat 0 MUST be kind="trace_viewer". Never anything else. This is locked.
+  - Beats 1..3 are yours to choose freely. You may keep the provisional
+    picks, replace them, or reorder them.
+  - Every external_url with source="planner" MUST have a fully-qualified
+    https:// URL. No relative paths, no placeholders.
+  - Every external_url with source="stage" MUST reference a valid
+    stage_index (0..N-1 where N is the number of stages in the plan).
+
+Choice guidance — you now know what each stage actually produced:
+  - Prefer real, viewable URLs that appear in a stage's reply_text. If a
+    stage output mentions "https://github.com/foo/bar" and that repo is
+    publicly viewable, use it.
+  - Use the `artifact` beat when the alternative would be a login wall,
+    404, private repo, rate-limited page, or generally-unviewable URL.
+    Signals of unviewable: the task said "create a PRIVATE repo", the
+    URL is a paid product page requiring login, the domain is behind
+    auth (internal tools, jira, notion, etc.).
+  - If no stage produced a concrete URL for a beat's topic, fall back
+    to a Google search URL for the most informative query you can build
+    from the stage output. Format:
+        https://www.google.com/search?q=<url-encoded query>
+  - Distinct beats should show DISTINCT pages. Don't repeat the same URL
+    across multiple beats.
+  - Ordering matters — the beats will play in order over the narration.
+    Put the "gather" beats before the "produce" / "verdict" beats.
+  - Match beat labels to what the viewer will see (3-8 words each). Not
+    "external_url" — something like "NVIDIA DGX Spark page" or
+    "GitHub repo list".
+
+Style:
+  - Return the JSON object only. No prose outside the JSON.
+"""
+
+
+def _reconcile_beat_from_dict(
+    b: dict[str, Any],
+    n_stages: int,
+    has_artifact: bool,
+) -> Optional[Beat]:
+    """
+    Validate one raw beat dict from the reconciler. Returns None if the
+    beat is malformed — caller will treat that as a hard error.
+    """
+    if not isinstance(b, dict):
+        return None
+    kind = str(b.get("kind") or "").strip()
+    label = str(b.get("label") or "").strip()
+    if kind == "trace_viewer":
+        return Beat(kind="trace_viewer", label=label or "local trace log")
+    if kind == "artifact":
+        if not has_artifact:
+            return None
+        return Beat(kind="artifact", label=label or "local result page")
+    if kind == "external_url":
+        source = str(b.get("source") or "").strip()
+        if source == "planner":
+            url = str(b.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                return None
+            return Beat(kind="external_url", label=label,
+                        source="planner", url=url)
+        if source == "stage":
+            si = b.get("stage_index")
+            try:
+                si_int = int(si)
+            except (TypeError, ValueError):
+                return None
+            if si_int < 0 or si_int >= n_stages:
+                return None
+            hint = str(b.get("url_hint") or "").strip()
+            return Beat(kind="external_url", label=label,
+                        source="stage", stage_index=si_int,
+                        url_hint=hint)
+    return None
+
+
+def _truncate_for_prompt(text: str, max_chars: int) -> str:
+    text = (text or "").strip()
+    if len(text) <= max_chars:
+        return text
+    head = text[: max_chars - 40]
+    return head + f"\n... [truncated, {len(text) - len(head)} more chars]"
+
+
+def _build_reconcile_user_prompt(
+    plan: RunPlan,
+    stage_records: list[dict[str, Any]],
+    artifact_text: Optional[str],
+) -> str:
+    n_stages = len(plan.stages)
+    lines: list[str] = []
+    lines.append(f"PLAN INTENT     : {plan.intent}")
+    lines.append(f"PLAN TOPIC      : {plan.narration_topic}")
+    lines.append(f"COMPLEXITY      : {plan.complexity}")
+    lines.append(f"TARGET DURATION : {plan.target_duration_s:.1f}s")
+    lines.append(f"STAGE COUNT     : {n_stages}")
+
+    if plan.artifact:
+        lines.append(
+            f"ARTIFACT        : {plan.artifact.filename} "
+            f"(from role='{plan.artifact.source_role}', "
+            f"renderer={plan.artifact.renderer}) "
+            f"titled '{plan.artifact.title}'"
+        )
+        lines.append(
+            "                  Local URL at record time: "
+            f"http://localhost:8000/{plan.artifact.filename}"
+        )
+    else:
+        lines.append("ARTIFACT        : (none — do NOT emit an 'artifact' beat)")
+
+    lines.append("")
+    lines.append("PROVISIONAL BEATS (from phase A — you may keep, change, or reorder):")
+    for i, b in enumerate(plan.beats):
+        lines.append(f"  [{i}] {_beat_to_summary(b)}")
+
+    lines.append("")
+    lines.append("STAGES + THEIR REAL OUTPUTS (verbatim, truncated):")
+    for i, r in enumerate(stage_records):
+        agent = r.get("agent") or ""
+        role = r.get("output_role") or ""
+        task = _truncate_for_prompt(r.get("task") or "", 400)
+        reply = _truncate_for_prompt(r.get("reply_text") or "", 2000)
+        lines.append(f"  --- stage {i} (agent={agent}, role={role}) ---")
+        lines.append(f"  TASK: {task}")
+        lines.append(f"  REPLY:\n{reply}")
+
+    if artifact_text is not None:
+        lines.append("")
+        lines.append("RENDERED ARTIFACT CONTENTS (first ~1500 chars):")
+        lines.append(_truncate_for_prompt(artifact_text, 1500))
+
+    lines.append("")
+    lines.append("Return the final beats now. Remember: exactly 4, beat 0 is trace_viewer.")
+    return "\n".join(lines)
+
+
+def _beat_to_summary(b: Beat) -> str:
+    if b.kind == "trace_viewer":
+        return f"trace_viewer '{b.label}'"
+    if b.kind == "artifact":
+        return f"artifact '{b.label}'"
+    if b.kind == "external_url":
+        if b.source == "planner":
+            return f"external_url planner url={b.url} '{b.label}'"
+        return (
+            f"external_url from stage[{b.stage_index}] "
+            f"hint='{b.url_hint}' '{b.label}'"
+        )
+    return f"unknown-kind={b.kind}"
+
+
+def reconcile_beats(
+    plan: RunPlan,
+    stage_records: list[dict[str, Any]],
+    artifact_text: Optional[str],
+    model: str,
+    openai_client: Any,
+) -> list[Beat]:
+    """
+    Phase B — post-run beat reconciliation. Called AFTER every stage has
+    executed and the artifact (if any) has been rendered.
+
+    stage_records: list of dicts, one per stage, in stage-index order. Each
+        must have at least the keys: agent, task, reply_text, output_role.
+        (This is the same shape stored in the trace files.)
+    artifact_text: rendered contents of the local artifact page (markdown
+        source or HTML body text), or None if the plan has no artifact.
+    Returns exactly 4 validated Beat objects.
+    Raises ReconcilerError on any failure — caller must not silently
+    fall back.
+    """
+    n_stages = len(plan.stages)
+    if n_stages == 0:
+        raise ReconcilerError("plan has no stages; nothing to reconcile from")
+
+    system_prompt = _RECONCILE_SYSTEM_PROMPT
+    user_prompt = _build_reconcile_user_prompt(plan, stage_records, artifact_text)
+
+    def _call(**extra: Any) -> str:
+        resp = openai_client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            **extra,
+        )
+        return (resp.choices[0].message.content or "").strip()
+
+    attempts: list[dict[str, Any]] = [
+        {"response_format": {"type": "json_object"}, "temperature": 0.3},
+        {"response_format": {"type": "json_object"}},
+        {"temperature": 0.3},
+    ]
+
+    last_err: Optional[Exception] = None
+    content = ""
+    for extra in attempts:
+        try:
+            content = _call(**extra)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            content = ""
+            continue
+        if content:
+            break
+
+    if not content:
+        raise ReconcilerError(
+            f"reconciler API call returned no content "
+            f"(last error: {last_err})"
+        )
+
+    raw = _parse_json_lenient(content)
+    if not raw:
+        try:
+            raw = json.loads(content)
+        except json.JSONDecodeError as e:
+            raise ReconcilerError(
+                f"reconciler reply is not valid JSON: {e}. "
+                f"Raw content head: {content[:200]!r}"
+            )
+
+    beats_raw = raw.get("beats")
+    if not isinstance(beats_raw, list):
+        raise ReconcilerError(
+            "reconciler reply missing 'beats' array "
+            f"(got keys: {list(raw.keys())})"
+        )
+    if len(beats_raw) != 4:
+        raise ReconcilerError(
+            f"reconciler returned {len(beats_raw)} beats; must be exactly 4"
+        )
+
+    has_artifact = plan.artifact is not None
+    final_beats: list[Beat] = []
+    for i, b in enumerate(beats_raw):
+        beat = _reconcile_beat_from_dict(b, n_stages, has_artifact)
+        if beat is None:
+            raise ReconcilerError(
+                f"reconciler beat[{i}] is malformed or references invalid "
+                f"stage/artifact: {b!r}"
+            )
+        final_beats.append(beat)
+
+    if final_beats[0].kind != "trace_viewer":
+        raise ReconcilerError(
+            f"reconciler beat[0] must be kind='trace_viewer', "
+            f"got kind='{final_beats[0].kind}'"
+        )
+
+    return final_beats
+
+
+# ---------------------------------------------------------------------------
 # Fallback: the historical book / GitHub / markdown-writer pipeline as a plan
 # ---------------------------------------------------------------------------
 def default_book_plan(github_user: str, max_books: int = 3) -> RunPlan:
@@ -646,9 +951,35 @@ def default_book_plan(github_user: str, max_books: int = 3) -> RunPlan:
 # ---------------------------------------------------------------------------
 # Pretty-print for operator logs
 # ---------------------------------------------------------------------------
-def render_plan_for_log(plan: RunPlan) -> str:
+def _format_beat_line(i: int, b: Beat) -> str:
+    if b.kind == "trace_viewer":
+        return f"  [{i}] trace_viewer ({b.label})"
+    if b.kind == "artifact":
+        return f"  [{i}] artifact ({b.label})"
+    src = b.source or "?"
+    if src == "planner":
+        return f"  [{i}] external planner url={b.url} ({b.label})"
+    return (
+        f"  [{i}] external from stage[{b.stage_index}] "
+        f"hint='{b.url_hint}' ({b.label})"
+    )
+
+
+def render_beats_for_log(beats: list[Beat], title: str = "Beats") -> str:
+    """Pretty-print a list of beats under a titled section."""
+    lines = [f"─── {title} ─────────────────────────────────────"]
+    lines.append(f"beats            : {len(beats)}")
+    for i, b in enumerate(beats):
+        lines.append(_format_beat_line(i, b))
+    lines.append("─────────────────────────────────────────────────")
+    return "\n".join(lines)
+
+
+def render_plan_for_log(plan: RunPlan, provisional: bool = False) -> str:
+    beats_tag = " (provisional)" if provisional else ""
+    header_tag = " (provisional)" if provisional else ""
     lines = []
-    lines.append("─── RunPlan ─────────────────────────────────────")
+    lines.append(f"─── RunPlan{header_tag} ─────────────────────────────────────")
     lines.append(f"intent           : {plan.intent}")
     lines.append(f"complexity       : {plan.complexity}")
     lines.append(f"target_duration  : {plan.target_duration_s:.1f}s")
@@ -658,21 +989,9 @@ def render_plan_for_log(plan: RunPlan) -> str:
         lines.append(f"  [{i}] agent={s.agent}  role={s.output_role}")
         first_line = s.task.strip().splitlines()[0][:120] if s.task.strip() else ""
         lines.append(f"       task: {first_line}...")
-    lines.append(f"beats            : {len(plan.beats)}")
+    lines.append(f"beats{beats_tag:<12} : {len(plan.beats)}")
     for i, b in enumerate(plan.beats):
-        if b.kind == "trace_viewer":
-            lines.append(f"  [{i}] trace_viewer ({b.label})")
-        elif b.kind == "artifact":
-            lines.append(f"  [{i}] artifact ({b.label})")
-        else:
-            src = b.source or "?"
-            if src == "planner":
-                lines.append(f"  [{i}] external planner url={b.url} ({b.label})")
-            else:
-                lines.append(
-                    f"  [{i}] external from stage[{b.stage_index}] "
-                    f"hint='{b.url_hint}' ({b.label})"
-                )
+        lines.append(_format_beat_line(i, b))
     if plan.artifact:
         lines.append(
             f"artifact         : {plan.artifact.filename} "

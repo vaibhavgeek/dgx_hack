@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import copy
 import json
 import math
 import os
@@ -66,7 +67,8 @@ if str(_HERE) not in sys.path:
 import planner as _planner  # noqa: E402
 from planner import (  # noqa: E402
     RunPlan, Stage, Beat, Artifact,
-    plan_run, default_book_plan, render_plan_for_log,
+    plan_run, reconcile_beats, ReconcilerError,
+    default_book_plan, render_plan_for_log, render_beats_for_log,
     templated_url_for_hint,
 )
 
@@ -118,6 +120,13 @@ DEFAULT_GITHUB_USER = "vaibhavgeek"
 DEFAULT_MAX_BOOKS = 3
 
 REQUEST_TIMEOUT_S = 600.0
+
+# Per-stage cap on auto-approval / auto-response resume loops. Every time the
+# agent's turn ends paused (tool.approval_required, tool.response_required, or
+# mcp.auth_required), stream_turn() auto-resumes with the appropriate input.
+# This bounds how many times we'll try before giving up, so a misbehaving
+# agent can't spin us forever.
+MAX_AUTO_RESUMES = 10
 
 # TTS + narration models.
 DEFAULT_TTS_MODEL = "tts-1-hd"
@@ -1109,6 +1118,85 @@ def _resolve_task_template(
         return template
 
 
+# ===========================================================================
+# Plan sidecar (records provisional + final beats side-by-side)
+# ===========================================================================
+def _beat_to_dict(b: Beat) -> dict[str, Any]:
+    """Serialise a Beat to a plain dict (drops None fields for cleaner JSON)."""
+    d = {
+        "kind": b.kind,
+        "label": b.label,
+        "url": b.url,
+        "source": b.source,
+        "stage_index": b.stage_index,
+        "url_hint": b.url_hint,
+    }
+    return {k: v for k, v in d.items() if v is not None and v != ""}
+
+
+def _write_plan_sidecar(
+    voiceover_dir: Path,
+    run_ts: int,
+    plan: RunPlan,
+    provisional_beats: Optional[list[Beat]] = None,
+) -> Path:
+    """
+    Write voiceover/traces/<run_ts>-plan.json.
+
+    Schema version 2 (current):
+        {
+          "schema_version": 2,
+          "final_plan": <plan.to_dict()>,
+          "provisional_beats": [<beat dicts>]   # optional, present only after phase A
+        }
+
+    Backwards-compat readers can look at either schema_version==2's
+    "final_plan", or (legacy) a flat plan dict at the top level.
+    """
+    traces_dir = voiceover_dir / "traces"
+    traces_dir.mkdir(parents=True, exist_ok=True)
+    sidecar_path = traces_dir / f"{run_ts}-plan.json"
+    payload: dict[str, Any] = {
+        "schema_version": 2,
+        "final_plan": plan.to_dict(),
+    }
+    if provisional_beats is not None:
+        payload["provisional_beats"] = [_beat_to_dict(b) for b in provisional_beats]
+    sidecar_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2)
+    )
+    return sidecar_path
+
+
+def _diff_beats_for_log(
+    provisional: list[Beat],
+    final: list[Beat],
+) -> str:
+    """
+    Pretty-print the diff between the provisional beat list and the final one.
+    Highlights positional changes and marks unchanged beats.
+    """
+    n = max(len(provisional), len(final))
+    lines: list[str] = []
+    lines.append("─── Reconciler diff (provisional → final) ─────────")
+    any_changed = False
+    for i in range(n):
+        prov = provisional[i] if i < len(provisional) else None
+        fin = final[i] if i < len(final) else None
+        prov_s = _planner._beat_to_summary(prov) if prov is not None else "(none)"
+        fin_s = _planner._beat_to_summary(fin) if fin is not None else "(none)"
+        if prov_s == fin_s:
+            lines.append(f"  [{i}]  = {fin_s}")
+        else:
+            any_changed = True
+            lines.append(f"  [{i}]  ~ was:  {prov_s}")
+            lines.append(f"        now: {fin_s}")
+    if not any_changed:
+        lines.append("  (reconciler kept all provisional beats unchanged)")
+    lines.append("───────────────────────────────────────────────────")
+    return "\n".join(lines)
+
+
 def run_pipeline(
     client: httpx.Client,
     openai_client: OpenAI,
@@ -1117,9 +1205,16 @@ def run_pipeline(
     plan: RunPlan,
 ) -> tuple[int, Path | None, list[dict[str, Any]]]:
     """
-    Execute the RunPlan: run each stage in order, resolve symbolic output-role
-    placeholders in later stage tasks, render the optional artifact page, then
-    synthesize the end-to-end narration + MP3.
+    Execute the RunPlan in two phases:
+
+      1. Run every stage in order, resolve output-role placeholders in later
+         task templates, render the optional artifact page.
+      2. Call the phase-B reconciler to re-select beats 1..3 with full
+         knowledge of what the stages actually produced. Beat 0 is always
+         trace_viewer. Reconciler failures are FATAL — no silent fallback.
+
+    Only after both phases succeed do we synthesize narration + MP3, write
+    the trace viewer, and purge stale traces.
 
     Returns (rc, pipeline_trace_path, stage_records).
     """
@@ -1127,14 +1222,19 @@ def run_pipeline(
     voiceover_dir.mkdir(parents=True, exist_ok=True)
     run_ts = int(time.time())
 
-    # Persist the plan alongside the run so --last-run can honour it and so
-    # operators can audit what actually got sent to which agent.
-    plan_path = voiceover_dir / "traces" / f"{run_ts}-plan.json"
-    plan_path.parent.mkdir(parents=True, exist_ok=True)
-    plan_path.write_text(
-        json.dumps(plan.to_dict(), ensure_ascii=False, indent=2)
+    # Capture the provisional beats before the reconciler mutates them.
+    provisional_beats: list[Beat] = [copy.deepcopy(b) for b in plan.beats]
+
+    # Persist an initial sidecar so mid-pipeline failures still leave the
+    # provisional plan on disk for --last-run debugging.
+    sidecar_path = _write_plan_sidecar(
+        voiceover_dir, run_ts, plan, provisional_beats=provisional_beats,
     )
-    print(f"→ Plan persisted:     {plan_path}", file=sys.stderr)
+    print(f"→ Plan persisted:     {sidecar_path}", file=sys.stderr)
+    print(
+        render_plan_for_log(plan, provisional=True),
+        file=sys.stderr,
+    )
 
     stage_records: list[dict[str, Any]] = []
     outputs: dict[str, str] = {}   # output_role → reply_text
@@ -1164,8 +1264,10 @@ def run_pipeline(
         stage_records.append(record)
         outputs[stage.output_role] = record["reply_text"]
 
-    # Synthetic artifact stage (plan-driven, replaces the old hard-coded
-    # markdown-writer). If the plan didn't ask for an artifact, skip it.
+    # Synthetic artifact stage — MUST run before reconciler so the reconciler
+    # can inspect the rendered artifact contents when deciding beats 1..3.
+    artifact_source_text: Optional[str] = None
+    artifact_page_url: Optional[str] = None
     if plan.artifact is not None:
         try:
             source_text = outputs.get(plan.artifact.source_role, "")
@@ -1175,6 +1277,8 @@ def run_pipeline(
             html_path, page_url = write_artifact_page(
                 voiceover_dir, plan.artifact, source_text
             )
+            artifact_source_text = source_text
+            artifact_page_url = page_url
             print(f"→ Artifact html:      {html_path}", file=sys.stderr)
             print(f"→ Artifact URL:       {page_url}", file=sys.stderr)
 
@@ -1222,7 +1326,80 @@ def run_pipeline(
                 file=sys.stderr,
             )
 
-    # Combined narration + MP3.
+    # -------- Phase B: reconcile beats now that stages have run --------
+    # This is a hard requirement — no silent fallback. If the reconciler
+    # errors, we abort and preserve stage traces on disk for debugging.
+    print(
+        "\n→ Reconciling beats against actual stage output "
+        f"(model={args.planner_model})...",
+        file=sys.stderr,
+    )
+    # Build the stage-record shape the reconciler expects (only the plan's
+    # real stages, NOT the synthetic artifact-writer record we appended).
+    reconciler_stage_input = [
+        {
+            "agent": r.get("agent", ""),
+            "task": r.get("task", ""),
+            "reply_text": r.get("reply_text", ""),
+            "output_role": r.get("output_role", ""),
+        }
+        for r in stage_records[: len(plan.stages)]
+    ]
+    try:
+        final_beats = reconcile_beats(
+            plan=plan,
+            stage_records=reconciler_stage_input,
+            artifact_text=artifact_source_text,
+            model=args.planner_model,
+            openai_client=openai_client,
+        )
+    except ReconcilerError as e:
+        print(
+            f"\n[!] Reconciler FAILED: {e}\n"
+            f"    Aborting run — no video will be produced.\n"
+            f"    Stage traces preserved for debugging under: "
+            f"{voiceover_dir / 'traces'}",
+            file=sys.stderr,
+        )
+        # Refresh the trace viewer so operators can inspect what did run,
+        # but do NOT purge older traces (the run failed).
+        try:
+            write_trace_viewer(voiceover_dir, current_ts=run_ts)
+        except Exception:  # noqa: BLE001
+            pass
+        return 4, None, stage_records
+    except Exception as e:  # noqa: BLE001
+        # Any other exception (network, model outage, JSON parser bug) is
+        # treated the same way — hard fail per user decision.
+        print(
+            f"\n[!] Reconciler crashed unexpectedly "
+            f"({type(e).__name__}: {e}). Aborting run.",
+            file=sys.stderr,
+        )
+        try:
+            write_trace_viewer(voiceover_dir, current_ts=run_ts)
+        except Exception:  # noqa: BLE001
+            pass
+        return 4, None, stage_records
+
+    # Diff before mutating — makes the log show what actually changed.
+    print(
+        _diff_beats_for_log(provisional_beats, final_beats),
+        file=sys.stderr,
+    )
+
+    # Apply the reconciled beats to the plan and re-persist the sidecar
+    # so the final plan.json contains both provisional + final beats.
+    plan.beats = final_beats
+    sidecar_path = _write_plan_sidecar(
+        voiceover_dir, run_ts, plan, provisional_beats=provisional_beats,
+    )
+    print(
+        render_beats_for_log(final_beats, title="Final beats (reconciled)"),
+        file=sys.stderr,
+    )
+
+    # -------- Narration + MP3 (uses the RECONCILED beats) --------
     pipeline_trace_path: Path | None = None
     try:
         pipeline_trace_path = _write_pipeline_voiceover(
@@ -1238,9 +1415,7 @@ def run_pipeline(
         print(f"[!] pipeline voiceover failed: {type(e).__name__}: {e}", file=sys.stderr)
 
     # Purge older-run trace files now that this run has completed successfully
-    # (stages ran, artifact + narration + MP3 written). Skipped if any step
-    # above raised — we early-returned from those failure branches so the
-    # old traces are still on disk for --last-run to reuse.
+    # (stages ran, artifact + reconciler + narration + MP3 written).
     traces_dir = voiceover_dir / "traces"
     try:
         removed = _purge_old_traces(traces_dir, run_ts)
@@ -1363,6 +1538,9 @@ def _load_plan_for_trace(pipeline_trace_path: Path) -> Optional[RunPlan]:
     """
     Look up the persisted plan.json for a given pipeline trace. Returns None
     if no plan sidecar exists (older runs).
+
+    Handles both the current schema (v2: {"final_plan": {...},
+    "provisional_beats": [...]}) and the legacy flat-plan schema.
     """
     # First: check if the pipeline trace itself embeds the plan.
     try:
@@ -1377,7 +1555,20 @@ def _load_plan_for_trace(pipeline_trace_path: Path) -> Optional[RunPlan]:
     sidecar = pipeline_trace_path.parent / f"{ts_prefix}-plan.json"
     if sidecar.is_file():
         try:
-            return RunPlan.from_dict(json.loads(sidecar.read_text()))
+            raw = json.loads(sidecar.read_text())
+        except Exception:
+            return None
+        if not isinstance(raw, dict):
+            return None
+        # Schema v2 wraps the plan under 'final_plan'.
+        if raw.get("schema_version") == 2 and isinstance(raw.get("final_plan"), dict):
+            try:
+                return RunPlan.from_dict(raw["final_plan"])
+            except Exception:
+                return None
+        # Legacy: the file IS the plan dict.
+        try:
+            return RunPlan.from_dict(raw)
         except Exception:
             return None
     return None
@@ -1411,7 +1602,8 @@ def _build_plan(
             model=args.planner_model,
             openai_client=openai_client,
         )
-        print(render_plan_for_log(plan), file=sys.stderr)
+        # Detailed plan (marked as provisional) will be logged by run_pipeline
+        # once it captures the provisional-beats snapshot.
         return plan
     except Exception as e:
         print(f"[final] planner failed ({type(e).__name__}: {e}); "
@@ -1449,6 +1641,12 @@ def acquire_narration(
             client, openai_client, args, master_task, plan,
         )
     if rc != 0 or pipeline_trace_path is None:
+        if rc == 4:
+            raise RuntimeError(
+                "pipeline aborted: phase-B reconciler could not produce a "
+                "valid final beat list. Fix the reconciler prompt or model, "
+                "then re-run. Traces from this run are preserved on disk."
+            )
         raise RuntimeError(f"pipeline failed with rc={rc}")
 
     mp3_path = pipeline_trace_path.with_suffix(".mp3")
