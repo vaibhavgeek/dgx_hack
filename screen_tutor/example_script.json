@@ -1,0 +1,36 @@
+[
+  {
+    "type": "tooltip",
+    "t": 0.8,
+    "x": 400,
+    "y": 300,
+    "text": "Hey! Let me show you around.",
+    "duration": 2.5,
+    "expression": "happy"
+  },
+  {
+    "type": "focus",
+    "t": 4.0,
+    "x": 960,
+    "y": 400,
+    "duration": 1.5
+  },
+  {
+    "type": "tooltip",
+    "t": 4.2,
+    "x": 960,
+    "y": 400,
+    "text": "Click here to save your work.",
+    "duration": 2.5,
+    "expression": "pointing"
+  },
+  {
+    "type": "tooltip",
+    "t": 7.5,
+    "x": 1400,
+    "y": 700,
+    "text": "That's it, you're all set!",
+    "duration": 2.2,
+    "expression": "happy"
+  }
+]

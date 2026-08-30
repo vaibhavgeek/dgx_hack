@@ -1,0 +1,4 @@
+# url_agent extras (screen_tutor deps already cover mss, opencv, pillow, pynput).
+# pyautogui is a non-macOS fallback for keystroke injection; on macOS
+# we use `osascript` directly (permission-aware, no mapping layer).
+pyautogui>=0.9.54
