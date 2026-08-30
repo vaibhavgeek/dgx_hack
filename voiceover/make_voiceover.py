@@ -535,13 +535,30 @@ def write_trace_viewer(voiceover_dir: Path) -> Path:
     traces_dir = voiceover_dir / "traces"
     traces_dir.mkdir(parents=True, exist_ok=True)
 
-    # Manifest = list of trace files sorted newest first.
-    trace_files = sorted(
-        traces_dir.glob("*.json"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    manifest = [p.name for p in trace_files if p.name != "manifest.json"]
+    # Trace filenames start with the pipeline's run_ts (unix seconds), e.g.
+    #   1788047303-1-github-manager.json
+    #   1788047303-2-product-scraper.json
+    #   1788047303-3-markdown-writer.json
+    #   1788047303-pipeline.json
+    # We only want the LATEST run to show up in the viewer — pick the highest
+    # run_ts prefix and drop everything else from the manifest.
+    trace_files = [p for p in traces_dir.glob("*.json") if p.name != "manifest.json"]
+
+    def _run_ts(p: Path) -> int:
+        head = p.name.split("-", 1)[0]
+        try:
+            return int(head)
+        except ValueError:
+            return -1
+
+    latest_ts = max((_run_ts(p) for p in trace_files), default=-1)
+    latest_files = [p for p in trace_files if _run_ts(p) == latest_ts]
+
+    # Within the latest run, sort by mtime (newest first) so the pipeline
+    # summary — written last — ends up first in the manifest. The viewer
+    # re-sorts to chronological order anyway.
+    latest_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    manifest = [p.name for p in latest_files]
     (traces_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2)
     )
