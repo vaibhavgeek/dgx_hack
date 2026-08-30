@@ -1,0 +1,586 @@
+"""planner.py — LLM-driven RunPlan builder for make_demo.py.
+
+Given the master prompt (whatever the user typed) and the list of TrueForge
+agents actually available on the server, ask an LLM to produce an executable
+RunPlan describing:
+
+    - which agents to call, in what order, with what task text
+    - which URLs the screen-recording should visit for each of the 4 beats
+    - whether a synthetic local artifact page should be rendered, and from
+      which stage's output
+
+The rest of the pipeline in make_demo.py is generic and works off of the plan.
+No book-specific / GitHub-specific / markdown-specific code lives here — those
+are just examples of what a valid plan can describe.
+
+Public API:
+    plan_run(master_prompt, github_user, agents, model, openai_client) -> RunPlan
+    default_book_plan(github_user, max_books) -> RunPlan   # safety fallback
+    render_plan_for_log(plan) -> str                        # pretty-print
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field, asdict
+from typing import Any, Optional
+
+
+# ---------------------------------------------------------------------------
+# Public dataclass schema
+# ---------------------------------------------------------------------------
+@dataclass
+class Stage:
+    agent: str
+    task: str
+    output_role: str
+
+
+@dataclass
+class Artifact:
+    filename: str            # e.g. "artifact.html"
+    title: str
+    source_role: str         # must match some stage's output_role
+    renderer: str = "markdown"   # "markdown" | "raw"
+
+
+@dataclass
+class Beat:
+    """
+    kind:
+      "trace_viewer"  → always http://localhost:8000/
+      "artifact"      → always http://localhost:8000/{plan.artifact.filename}
+      "external_url"  → real page on the internet.
+                        If source == "planner": use `url` directly.
+                        If source == "stage":   extract from stage_records[stage_index]
+                                                using `url_hint` as a substring hint.
+    """
+    kind: str
+    label: str = ""
+    url: Optional[str] = None
+    source: Optional[str] = None       # "planner" | "stage"
+    stage_index: Optional[int] = None
+    url_hint: Optional[str] = None     # e.g. "linkedin.com", "github.com"
+
+
+@dataclass
+class RunPlan:
+    intent: str
+    narration_topic: str
+    stages: list[Stage] = field(default_factory=list)
+    beats: list[Beat] = field(default_factory=list)
+    artifact: Optional[Artifact] = None
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        if self.artifact is None:
+            d["artifact"] = None
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "RunPlan":
+        stages = [Stage(**s) for s in d.get("stages", [])]
+        beats = [Beat(**b) for b in d.get("beats", [])]
+        art_d = d.get("artifact")
+        artifact = Artifact(**art_d) if art_d else None
+        return cls(
+            intent=d.get("intent") or "",
+            narration_topic=d.get("narration_topic") or "",
+            stages=stages,
+            beats=beats,
+            artifact=artifact,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Well-known URL templates — used when the planner asks for a hint-based
+# stage-extracted URL but the stage's reply text doesn't actually contain
+# any URL matching the hint. We synthesize a plausible one so the video
+# doesn't fall back to some random unrelated page.
+# ---------------------------------------------------------------------------
+KNOWN_HOST_TEMPLATES: dict[str, str] = {
+    "linkedin.com":     "https://www.linkedin.com/in/{user}",
+    "github.com":       "https://github.com/{user}",
+    "twitter.com":      "https://twitter.com/{user}",
+    "x.com":            "https://x.com/{user}",
+    "news.ycombinator": "https://news.ycombinator.com/user?id={user}",
+    "stackoverflow":    "https://stackoverflow.com/users/{user}",
+    "amazon":           "https://www.amazon.com/",
+    "oreilly":          "https://www.oreilly.com/",
+    "bookshop":         "https://bookshop.org/",
+}
+
+
+def templated_url_for_hint(hint: str, github_user: str) -> Optional[str]:
+    if not hint:
+        return None
+    hint_l = hint.lower()
+    for key, tmpl in KNOWN_HOST_TEMPLATES.items():
+        if key in hint_l:
+            return tmpl.format(user=github_user)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Prompt construction
+# ---------------------------------------------------------------------------
+_SYSTEM_PROMPT = """You plan a ~20-second screen-recording demo of a multi-agent run.
+
+You are given:
+  - A MASTER PROMPT describing what the user wants the agents to accomplish.
+  - A GITHUB_USER string (may or may not be relevant depending on the prompt).
+  - A list of AGENTS actually configured on this TrueForge server. You may
+    ONLY pick from these agent names. Each agent may include a short
+    description; if not, infer capability from the name.
+
+You MUST return strict JSON matching this schema exactly:
+
+{
+  "intent": "<one short kebab-case label, e.g. hiring-assessment, book-recs, hn-summary>",
+  "narration_topic": "<one sentence describing what happens, present tense>",
+  "stages": [
+    {
+      "agent": "<one of the given agent names>",
+      "task": "<the full instruction to send to that agent as a user message>",
+      "output_role": "<short snake_case symbolic key for this stage's output>"
+    },
+    ...  1 to 3 stages
+  ],
+  "beats": [
+    { "kind": "trace_viewer",  "label": "local trace log" },
+    { "kind": "external_url",  "label": "<short label>",
+      "source": "planner", "url": "https://..." },
+    { "kind": "external_url",  "label": "<short label>",
+      "source": "stage", "stage_index": <0-based index into stages>,
+      "url_hint": "<substring like linkedin.com or github.com>" },
+    { "kind": "artifact",      "label": "<short label>" }
+  ],
+  "artifact": {
+    "filename": "artifact.html",
+    "title": "<H1 for the local artifact page>",
+    "source_role": "<must match one of the output_role values above>",
+    "renderer": "markdown"
+  }
+}
+
+Rules:
+  - `stages` has 1..3 entries. Prefer 2 stages when the master prompt naturally
+    splits into "gather" then "analyse/produce".
+  - Later stage tasks MAY reference earlier stage outputs by writing
+    `{<output_role>}` in the task string — those placeholders will be replaced
+    at runtime with the earlier stage's reply text. Example: if stage 1 has
+    output_role "profile", stage 2's task may contain "PROFILE:\\n{profile}".
+  - `beats` MUST have exactly 4 entries. Beat 0 SHOULD be `trace_viewer`.
+    The last beat SHOULD be `artifact` if you set an artifact, else another
+    `external_url`. The middle two beats are the story — pick URLs that
+    visually anchor what the agents did.
+  - `external_url` with `source: "planner"` needs a concrete `url`.
+  - `external_url` with `source: "stage"` needs `stage_index` and `url_hint`
+    (a substring of the URL host the beat should show, e.g. "linkedin.com").
+  - `artifact` may be null / omitted if the run doesn't produce a synthetic
+    local page. In that case ALL 4 beats must be trace_viewer or external_url.
+  - `artifact.source_role` MUST match one of the stages' output_role values.
+  - The renderer "markdown" wraps the stage's reply_text with an H1 titled
+    `artifact.title` and renders it as markdown. Use "raw" only when the stage
+    already returns HTML.
+  - Everything the user could care about — the developer, the topic, the
+    verdict — should be reflected somewhere in the plan. Don't be generic;
+    let the master prompt drive the specifics.
+  - Return the JSON object only. No commentary.
+"""
+
+
+def _build_user_prompt(master_prompt: str, github_user: str,
+                       agents: list[dict[str, Any]]) -> str:
+    lines = [
+        f"MASTER PROMPT:\n{master_prompt.strip()}",
+        "",
+        f"GITHUB_USER: {github_user}",
+        "",
+        "AGENTS AVAILABLE (JSON list; you MAY only pick names from here):",
+    ]
+    slim = []
+    for a in agents:
+        slim.append({
+            "name": a.get("name", ""),
+            "description": (a.get("description") or a.get("desc")
+                            or a.get("summary") or "").strip()[:400],
+        })
+    lines.append(json.dumps(slim, indent=2, ensure_ascii=False))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Lenient JSON parser (mirrors the one in make_demo.py, kept local so this
+# module is self-contained).
+# ---------------------------------------------------------------------------
+def _escape_control_chars_in_strings(s: str) -> str:
+    result: list[str] = []
+    in_str = False
+    escape = False
+    for ch in s:
+        if in_str:
+            if escape:
+                result.append(ch)
+                escape = False
+                continue
+            if ch == "\\":
+                result.append(ch)
+                escape = True
+                continue
+            if ch == '"':
+                in_str = False
+                result.append(ch)
+                continue
+            if ch == "\n":
+                result.append("\\n"); continue
+            if ch == "\r":
+                result.append("\\r"); continue
+            if ch == "\t":
+                result.append("\\t"); continue
+            result.append(ch)
+        else:
+            if ch == '"':
+                in_str = True
+            result.append(ch)
+    return "".join(result)
+
+
+def _parse_json_lenient(content: str) -> dict[str, Any]:
+    if not content:
+        return {}
+    fenced = re.match(r"^```(?:json)?\s*(.*?)\s*```$", content, re.DOTALL)
+    if fenced:
+        content = fenced.group(1)
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        pass
+    start = content.find("{")
+    end = content.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        candidate = content[start:end + 1]
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            try:
+                return json.loads(_escape_control_chars_in_strings(candidate))
+            except json.JSONDecodeError:
+                pass
+    return {}
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+class PlanValidationError(ValueError):
+    pass
+
+
+def _validate_and_repair(raw: dict[str, Any],
+                         available_agent_names: list[str]) -> RunPlan:
+    """Turn a raw JSON dict into a validated RunPlan. Raises on unrecoverable."""
+    if not isinstance(raw, dict):
+        raise PlanValidationError("plan is not a JSON object")
+
+    intent = str(raw.get("intent") or "").strip() or "demo"
+    narration_topic = str(raw.get("narration_topic") or "").strip() \
+        or "The pipeline runs the requested task and shows its output."
+
+    stages_raw = raw.get("stages") or []
+    if not isinstance(stages_raw, list) or not stages_raw:
+        raise PlanValidationError("plan has no stages")
+
+    stages: list[Stage] = []
+    seen_roles: set[str] = set()
+    for i, s in enumerate(stages_raw[:3]):
+        if not isinstance(s, dict):
+            raise PlanValidationError(f"stage {i} is not an object")
+        agent = str(s.get("agent") or "").strip()
+        task = str(s.get("task") or "").strip()
+        role = str(s.get("output_role") or "").strip() or f"stage_{i+1}"
+        if not agent:
+            raise PlanValidationError(f"stage {i} has no agent")
+        if agent not in available_agent_names:
+            raise PlanValidationError(
+                f"stage {i} picked unknown agent '{agent}'. "
+                f"Available: {', '.join(available_agent_names)}"
+            )
+        if not task:
+            raise PlanValidationError(f"stage {i} has no task text")
+        # de-dupe roles
+        base_role = role
+        n = 1
+        while role in seen_roles:
+            n += 1
+            role = f"{base_role}_{n}"
+        seen_roles.add(role)
+        stages.append(Stage(agent=agent, task=task, output_role=role))
+
+    # Artifact (optional)
+    art_raw = raw.get("artifact")
+    artifact: Optional[Artifact] = None
+    if isinstance(art_raw, dict) and art_raw:
+        source_role = str(art_raw.get("source_role") or "").strip()
+        if source_role and source_role not in seen_roles:
+            # Try to remap to last stage's role rather than fail.
+            source_role = stages[-1].output_role
+        if source_role:
+            filename = str(art_raw.get("filename") or "artifact.html").strip()
+            if "/" in filename or "\\" in filename:
+                filename = "artifact.html"
+            if not filename.endswith(".html"):
+                filename = filename + ".html"
+            title = str(art_raw.get("title") or "Result").strip()
+            renderer = str(art_raw.get("renderer") or "markdown").strip().lower()
+            if renderer not in ("markdown", "raw"):
+                renderer = "markdown"
+            artifact = Artifact(
+                filename=filename,
+                title=title,
+                source_role=source_role,
+                renderer=renderer,
+            )
+
+    # Beats — clamp/pad to 4
+    beats_raw = raw.get("beats") or []
+    beats: list[Beat] = []
+    if isinstance(beats_raw, list):
+        for b in beats_raw[:4]:
+            if not isinstance(b, dict):
+                continue
+            kind = str(b.get("kind") or "").strip()
+            label = str(b.get("label") or "").strip()
+            if kind == "trace_viewer":
+                beats.append(Beat(kind="trace_viewer",
+                                  label=label or "local trace log"))
+            elif kind == "artifact":
+                if artifact is None:
+                    # Beat asks for artifact but plan has none → make one from
+                    # the last stage so the beat isn't dead.
+                    artifact = Artifact(
+                        filename="artifact.html",
+                        title=intent.replace("-", " ").title(),
+                        source_role=stages[-1].output_role,
+                        renderer="markdown",
+                    )
+                beats.append(Beat(kind="artifact",
+                                  label=label or "local result page"))
+            elif kind == "external_url":
+                source = str(b.get("source") or "").strip()
+                if source == "planner":
+                    url = str(b.get("url") or "").strip()
+                    if not url.startswith(("http://", "https://")):
+                        continue  # skip garbage
+                    beats.append(Beat(kind="external_url", label=label,
+                                      source="planner", url=url))
+                elif source == "stage":
+                    si = b.get("stage_index")
+                    try:
+                        si_int = int(si)
+                    except (TypeError, ValueError):
+                        continue
+                    if si_int < 0 or si_int >= len(stages):
+                        continue
+                    hint = str(b.get("url_hint") or "").strip()
+                    beats.append(Beat(kind="external_url", label=label,
+                                      source="stage", stage_index=si_int,
+                                      url_hint=hint))
+                else:
+                    # unknown source → skip
+                    continue
+
+    # Pad to 4 beats if planner returned fewer.
+    if not beats:
+        beats.append(Beat(kind="trace_viewer", label="local trace log"))
+    while len(beats) < 4:
+        if artifact is not None and not any(b.kind == "artifact" for b in beats):
+            beats.append(Beat(kind="artifact", label="local result page"))
+        else:
+            # Fill with a generic github profile beat as a safe default.
+            beats.append(Beat(
+                kind="external_url", label="context",
+                source="planner",
+                url="https://github.com/",
+            ))
+    beats = beats[:4]
+
+    return RunPlan(
+        intent=intent,
+        narration_topic=narration_topic,
+        stages=stages,
+        beats=beats,
+        artifact=artifact,
+    )
+
+
+# ---------------------------------------------------------------------------
+# The planner call
+# ---------------------------------------------------------------------------
+def plan_run(
+    master_prompt: str,
+    github_user: str,
+    agents: list[dict[str, Any]],
+    model: str,
+    openai_client: Any,
+) -> RunPlan:
+    """
+    Ask the LLM to produce a RunPlan. Raises on unrecoverable failure — caller
+    should catch and fall back to default_book_plan().
+    """
+    available = [a.get("name") for a in agents if a.get("name")]
+    if not available:
+        raise PlanValidationError("no agents available on TrueForge server")
+
+    user_prompt = _build_user_prompt(master_prompt, github_user, agents)
+
+    def _call(**extra: Any) -> str:
+        resp = openai_client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            **extra,
+        )
+        return (resp.choices[0].message.content or "").strip()
+
+    attempts: list[dict[str, Any]] = [
+        {"response_format": {"type": "json_object"}, "temperature": 0.4},
+        {"response_format": {"type": "json_object"}},
+        {"temperature": 0.4},
+        {},
+    ]
+
+    last_err: Optional[Exception] = None
+    for extra in attempts:
+        try:
+            content = _call(**extra)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            continue
+        if not content:
+            continue
+        try:
+            raw = _parse_json_lenient(content)
+            if not raw:
+                raw = json.loads(content)  # last-ditch strict parse
+            return _validate_and_repair(raw, available)
+        except (json.JSONDecodeError, PlanValidationError) as e:
+            last_err = e
+            continue
+
+    raise PlanValidationError(
+        f"planner failed after all attempts; last error: {last_err}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fallback: the historical book / GitHub / markdown-writer pipeline as a plan
+# ---------------------------------------------------------------------------
+def default_book_plan(github_user: str, max_books: int = 3) -> RunPlan:
+    """
+    Encodes the pre-existing hard-coded book pipeline as a RunPlan so callers
+    have a working default when the planner LLM is unreachable or emits
+    nonsense.
+    """
+    return RunPlan(
+        intent="book-recs",
+        narration_topic=(
+            f"Read @{github_user}'s recent GitHub commits, recommend books "
+            "targeting the biggest skill gaps, and save them to a local "
+            "reading list."
+        ),
+        stages=[
+            Stage(
+                agent="github-manager",
+                output_role="profile",
+                task=(
+                    f"Look up the GitHub user '{github_user}'. Read their most "
+                    "recent public commits (aim for the last 50 commits across "
+                    "all repos they authored). For each commit, note: repo, "
+                    "message, primary file types changed, and rough additions/"
+                    "deletions.\n\n"
+                    "Then produce a short developer profile:\n"
+                    "  - Languages and frameworks they use most\n"
+                    "  - What kinds of work they ship\n"
+                    "  - Commit-message and diff-size style\n"
+                    "  - The 2-3 skill areas that would most improve their work\n\n"
+                    "Return plain text under 250 words, no markdown headings."
+                ),
+            ),
+            Stage(
+                agent="product-scraper",
+                output_role="books",
+                task=(
+                    "Given this developer profile and skill-gap analysis, "
+                    f"recommend 1 to {max_books} books that target the "
+                    "identified gaps. One book per distinct gap; prefer well-"
+                    "known, in-print technical books. Rank most-important first.\n\n"
+                    "For EACH book return:\n"
+                    "  - Title\n"
+                    "  - Author(s)\n"
+                    "  - Price (with currency)\n"
+                    "  - Direct product URL (Amazon, O'Reilly, or Bookshop)\n"
+                    "  - The specific skill gap it targets\n\n"
+                    "Return plain text, one book per block.\n\n"
+                    "PROFILE:\n{profile}"
+                ),
+            ),
+        ],
+        beats=[
+            Beat(kind="trace_viewer", label="local trace log"),
+            Beat(kind="external_url", label="github profile",
+                 source="planner",
+                 url=f"https://github.com/{github_user}"),
+            Beat(kind="external_url", label="book listing",
+                 source="stage", stage_index=1,
+                 url_hint="amazon.com"),
+            Beat(kind="artifact", label="local reading list"),
+        ],
+        artifact=Artifact(
+            filename="artifact.html",
+            title=f"Reading list for @{github_user}",
+            source_role="books",
+            renderer="markdown",
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pretty-print for operator logs
+# ---------------------------------------------------------------------------
+def render_plan_for_log(plan: RunPlan) -> str:
+    lines = []
+    lines.append("─── RunPlan ─────────────────────────────────────")
+    lines.append(f"intent           : {plan.intent}")
+    lines.append(f"narration_topic  : {plan.narration_topic}")
+    lines.append(f"stages           : {len(plan.stages)}")
+    for i, s in enumerate(plan.stages):
+        lines.append(f"  [{i}] agent={s.agent}  role={s.output_role}")
+        first_line = s.task.strip().splitlines()[0][:120] if s.task.strip() else ""
+        lines.append(f"       task: {first_line}...")
+    lines.append(f"beats            : {len(plan.beats)}")
+    for i, b in enumerate(plan.beats):
+        if b.kind == "trace_viewer":
+            lines.append(f"  [{i}] trace_viewer ({b.label})")
+        elif b.kind == "artifact":
+            lines.append(f"  [{i}] artifact ({b.label})")
+        else:
+            src = b.source or "?"
+            if src == "planner":
+                lines.append(f"  [{i}] external planner url={b.url} ({b.label})")
+            else:
+                lines.append(
+                    f"  [{i}] external from stage[{b.stage_index}] "
+                    f"hint='{b.url_hint}' ({b.label})"
+                )
+    if plan.artifact:
+        lines.append(
+            f"artifact         : {plan.artifact.filename} "
+            f"← {plan.artifact.source_role} ({plan.artifact.renderer})"
+        )
+    else:
+        lines.append("artifact         : (none)")
+    lines.append("─────────────────────────────────────────────────")
+    return "\n".join(lines)
